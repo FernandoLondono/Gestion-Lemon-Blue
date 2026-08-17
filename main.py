@@ -1,9 +1,12 @@
+
+from PyQt6.QtCore import Qt, pyqtSignal # Añade pyqtSignal
+from modulos.coordinador import CoordinadorSistema
 import sys
 from PyQt6.QtWidgets import QPushButton,QFrame, QToolBar,QStyle, QApplication, QMainWindow, QTabWidget, QWidget, QVBoxLayout, QLabel,QMessageBox
 from modulos.clientes import PestañaClientes
 from modulos.pedidosGenerar import PestañaPedidosGenerar 
 from modulos.pedidosAdministrar import PestañaPedidosAdministrar
-from modulos.config import URL_BASE as CONFIG_URL, HEADERS as CONFIG_HEADERS
+from config import URL_BASE as CONFIG_URL, HEADERS as CONFIG_HEADERS
 from modulos.pagosRegistrar import PestañaPagosRegistrar
 import requests
 from modulos.sincronizacion import sincronizar_nube_local
@@ -12,10 +15,11 @@ from PyQt6.QtCore import Qt
 from requests.exceptions import ConnectionError, Timeout
 
 class VentanaPrincipal(QMainWindow):
+    # Señal para avisarle al Gestor que cierre la ventana principal y abra el login
+    cerrar_sesion_signal = pyqtSignal()
+
     def __init__(self, id_usuario, nombre_usuario):
-
         super().__init__()
-
         self.id_usuario = id_usuario
         self.nombre_usuario = nombre_usuario
         
@@ -228,79 +232,127 @@ class VentanaPrincipal(QMainWindow):
 
             # Verificamos cuál botón se presionó realmente
             if msg.clickedButton() == btn_si:
-                # 1. Limpiamos sesión en Supabase
-                self.cerrar_sesion_supabase()
-                
-                # 2. Abrimos el Login y cerramos esta ventana
-                try:
-                    from modulos.login import VentanaLogin
-                    self.v_login = VentanaLogin()
-                    self.v_login.show()
-                    self.close() 
-                except Exception as e:
-                    print(f"Error al volver al login: {e}")
-                    self.close()
+                self.cerrar_sesion_signal.emit()
+
             else:
-                # Si presionó "No" o cerró la ventana, regresamos a la pestaña anterior
-                # Desconectamos temporalmente para no entrar en un bucle infinito
                 self.pestañas.blockSignals(True)
-                self.pestañas.setCurrentIndex(0) # aca se define que pestaña mostrar
+                self.pestañas.setCurrentIndex(0) 
                 self.pestañas.blockSignals(False)
-
-    def cerrar_sesion_supabase(self):
-        """Limpia la sesión y el dispositivo localmente y luego en la nube"""
-        import sqlite3
-        import os
-        
-        # Como este archivo (main.py) está en la raíz, la base de datos está en la misma carpeta
-        ruta_bd_local = os.path.join(os.path.dirname(__file__), "lemon_blue.db")
-
-        # --- 1. PRIMERO ACTUALIZAMOS LA BASE DE DATOS LOCAL (SQLite) ---
-        try:
-            conexion = sqlite3.connect(ruta_bd_local)
-            cursor = conexion.cursor()
-            
-            # Ponemos sesionActiva en 0, dispositivoActual en NULL, y marcamos sincronizado = 0
-            cursor.execute("""
-                UPDATE usuarios 
-                SET sesionActiva = 0, dispositivoActual = NULL, sincronizado = 0 
-                WHERE idUsuario = ?
-            """, (self.id_usuario,))
-            
-            conexion.commit()
-            conexion.close()
-        except Exception as e:
-            print(f"Error al limpiar sesión en BD local: {e}")
-
-        # --- 2. LUEGO ACTUALIZAMOS LA NUBE (Supabase) ---
-        try:
-            url_update = f"{CONFIG_URL}/usuarios?idUsuario=eq.{self.id_usuario}"
-            
-            # Enviamos None para que en SQL de la nube el campo quede como NULL (vacío)
-            datos = {
-                "sesionActiva": False,
-                "dispositivoActual": None 
-            }
-            
-            resp = requests.patch(url_update, headers=CONFIG_HEADERS, json=datos)
-            
-            # --- 3. SI LA NUBE SE ACTUALIZÓ BIEN, MARCAMOS COMO SINCRONIZADO LOCALMENTE ---
-            if resp.status_code in [200, 204]:
-                conexion = sqlite3.connect(ruta_bd_local)
-                cursor = conexion.cursor()
-                cursor.execute("UPDATE usuarios SET sincronizado = 1 WHERE idUsuario = ?", (self.id_usuario,))
-                conexion.commit()
-                conexion.close()
-            else:
-                print(f"Error de Supabase al cerrar sesión: {resp.text}")
                 
-        except Exception as e:
-            print(f"Error de red al limpiar sesión (se sincronizará después): {e}")
-           
+                
+     
 
+class GestorAplicacion:
+    """Clase maestra que controla qué ventana se muestra."""
+    def __init__(self):
+        self.coordinador = CoordinadorSistema()
+        self.v_login = None
+        self.v_principal = None
+        self.v_admin = None
+        self.v_cambio_clave = None
+        self.v_registro = None
+
+    def iniciar(self):
+        # 1. Intento de sincronización al arrancar
+        try:
+            from modulos.sincronizacion import sincronizar_nube_local
+            print("Sincronizando datos de inicio...")
+            sincronizar_nube_local()
+        except Exception as e:
+            print(f"No se pudo sincronizar al iniciar: {e}")
+            
+        # 2. Mostramos el login
+        self.mostrar_login()
+
+    def mostrar_login(self):
+        from modulos.login import VentanaLogin
+        
+        
+        if self.v_principal is not None:
+            self.v_principal.close()
+            self.v_principal = None
+
+        if hasattr(self, 'v_recuperar') and self.v_recuperar is not None:
+            self.v_recuperar.close()
+            self.v_recuperar = None
+
+        if hasattr(self, 'v_cambio_clave') and self.v_cambio_clave is not None:
+            self.v_cambio_clave.close()
+            self.v_cambio_clave = None
+            
+        self.v_login = VentanaLogin()
+        self.v_login.login_exitoso.connect(self.iniciar_sesion)
+        self.v_login.abrir_registro_signal.connect(self.mostrar_registro)
+        self.v_login.abrir_recuperacion_signal.connect(self.mostrar_recuperacion)
+        self.v_login.show()
+
+    def mostrar_registro(self):
+        from modulos.registroUsuario import RegistroUsuario
+        
+        # Cerramos el login temporalmente
+        if self.v_login is not None:
+            self.v_login.close()
+            
+        self.v_registro = RegistroUsuario()
+        # Conectamos la señal de "Salir" del registro para que vuelva a mostrar el login
+        self.v_registro.cerrar_registro_signal.connect(self.mostrar_login)
+        self.v_registro.show()
+
+    def iniciar_sesion(self, user, es_offline):
+        
+        id_u = user.get("idUsuario") or user.get("idusuario")
+        nombre_completo = f"{user.get('nombre', '')} {user.get('apellidos', '')}".strip()
+        es_superadmin = (user.get("usuario") == "superadmin")
+
+        if es_offline:
+            QMessageBox.information(None, "Modo Local", "Estás ingresando de forma local, sin conexión a internet.")
+
+        # --- 1. PRIMERO CREAMOS Y MOSTRAMOS LA NUEVA VENTANA ---
+        if user.get("claveTemporal"):
+            from modulos.cambioClave import VentanaCambioClave
+            self.v_cambio_clave = VentanaCambioClave(id_u, nombre_completo)
+            self.v_cambio_clave.regresar_login_signal.connect(self.mostrar_login)
+            self.v_cambio_clave.show()
+            
+        elif es_superadmin:
+            from modulos.administracion import VentanaAdministracion
+            self.v_admin = VentanaAdministracion(id_u, nombre_completo)
+            self.v_admin.cerrar_sesion_signal.connect(lambda: self.cerrar_sesion(id_u))
+            self.v_admin.showMaximized()
+            
+        else:
+            # Como VentanaPrincipal está en este mismo archivo, no hace falta importarla
+            self.v_principal = VentanaPrincipal(id_u, nombre_completo)
+            self.v_principal.cerrar_sesion_signal.connect(lambda: self.cerrar_sesion(id_u))
+            self.v_principal.showMaximized()
+
+        # --- 2. FINALMENTE, CERRAMOS EL LOGIN ---
+        # (Ahora PyQt no cerrará el programa porque ya vio que hay otra ventana abierta)
+        if self.v_login is not None:
+            self.v_login.close()
+    def cerrar_sesion(self, id_u):
+        # 1. Limpiamos la base de datos a través del coordinador
+        self.coordinador.cerrar_sesion(id_u)
+        # 2. Volvemos a mostrar el login
+        self.mostrar_login()
+
+    def mostrar_recuperacion(self):
+        from modulos.recuperarContraseña import VentanaRecuperar
+        
+        if self.v_login is not None:
+            self.v_login.close()
+            self.v_login=None
+            
+        self.v_recuperar = VentanaRecuperar()
+        self.v_recuperar.regresar_login_signal.connect(self.mostrar_login)
+        self.v_recuperar.show()
+
+# PUNTO DE ENTRADA ÚNICO DE LA APLICACIÓN
 if __name__ == "__main__":
     app = QApplication(sys.argv)
-    ventana = VentanaPrincipal()
-    ventana.show()
-    ventana.showMaximized() 
+    
+    # Instanciamos el Gestor y arrancamos el ciclo de vida
+    gestor = GestorAplicacion()
+    gestor.iniciar()
+    
     sys.exit(app.exec())
